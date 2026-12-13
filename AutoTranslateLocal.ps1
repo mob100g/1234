@@ -830,21 +830,20 @@ Say "======================================================================" Dar
 $pyLog = Join-Path $LogDir ('engine_' + (Get-Date -Format 'HHmmss') + '.txt')
 & $PythonExe $LocalScript $manifestPath 2>&1 | ForEach-Object {
     $line = [string]$_
-    $col = if ($line -match '\[X\]') { 'Red' }
-           elseif ($line -match '\[!\]') { 'Yellow' }
-           elseif ($line -match '\[\d+/\d+\]') { 'Green' }
-           elseif ($line -match '\[i\]') { 'Cyan' }
-           else { 'Gray' }
-    Write-Host $line -ForegroundColor $col
-    Add-Content -LiteralPath $pyLog -Value $line -Encoding UTF8
-}
+    if ($line -match '^@@JOB_DONE:(\d+)@@
 $engineCode = $LASTEXITCODE
 Write-AppLog "Engine exit code: $engineCode (full output: $pyLog)"
 
-# ==============================================================================
-# 4. POST-PROCESS, WRITE SRT, MUX
-# ==============================================================================
+# Fallback: record jobs that failed before producing a completion event.
 foreach ($j in $jobInfo) {
+    if (-not $processedJobs.ContainsKey($j.Name)) {
+        Complete-TranslatedJob $j
+        $processedJobs[$j.Name] = $true
+    }
+}
+
+# ==============================================================================
+# ==============================================================================\n# 4. PER-EPISODE OUTPUT: run as soon as Python finishes each episode\n# ==============================================================================\nfunction Complete-TranslatedJob($j) {
     $name = $j.Video.Name
     if (-not (Test-Path -LiteralPath $j.Json)) {
         Say "[X] $name : the engine produced no output." Red
@@ -893,10 +892,95 @@ foreach ($j in $jobInfo) {
         Status = $(if ($ok) { 'OK' } else { 'MUX FAILED' })
     })
     Remove-Item -LiteralPath $heSrt -Force -ErrorAction SilentlyContinue
+}\n\n$processedJobs = @{}\n# 5. DICTIONARY REPORTS & SUMMARY + CLEANUP
+# ==============================================================================
+foreach ($sName in $phraseCounts.Keys) {
+    Write-PhraseReport $phraseCounts[$sName] (Join-Path $ReportDir ($sName + '_phrases.txt'))
 }
 
+Say "`n==================== SUMMARY ====================" Cyan
+foreach ($r in $report) {
+    $col = if ($r.Status -eq 'OK') { 'Green' } else { 'Red' }
+    Say ('  {0} | {1} | {2} lines | {3} to check' -f $r.Name, $r.Status, $r.Lines, $r.Suspects) $col
+}
+Say "Lines to check and new names: $ReportDir" Magenta
+Say "Frequent phrases (for Idioms.txt): $ReportDir" Magenta
+
+Get-ChildItem -LiteralPath $WorkDir -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+Exit-Script 0
+) {
+        $doneIndex = [int]$Matches[1] - 1
+        if ($doneIndex -ge 0 -and $doneIndex -lt $jobInfo.Count) {
+            $doneJob = $jobInfo[$doneIndex]
+            if (-not $processedJobs.ContainsKey($doneJob.Name)) {
+                Complete-TranslatedJob $doneJob
+                $processedJobs[$doneJob.Name] = $true
+            }
+        }
+        return
+    }
+    $col = if ($line -match '\[X\]') { 'Red' }
+           elseif ($line -match '\[!\]') { 'Yellow' }
+           elseif ($line -match '\[\d+/\d+\]') { 'Green' }
+           elseif ($line -match '\[i\]') { 'Cyan' }
+           else { 'Gray' }
+    Write-Host $line -ForegroundColor $col
+    Add-Content -LiteralPath $pyLog -Value $line -Encoding UTF8
+}
+$engineCode = $LASTEXITCODE
+Write-AppLog "Engine exit code: $engineCode (full output: $pyLog)"
+
 # ==============================================================================
-# 5. DICTIONARY REPORTS & SUMMARY + CLEANUP
+# ==============================================================================\n# 4. PER-EPISODE OUTPUT: run as soon as Python finishes each episode\n# ==============================================================================\nfunction Complete-TranslatedJob($j) {
+    $name = $j.Video.Name
+    if (-not (Test-Path -LiteralPath $j.Json)) {
+        Say "[X] $name : the engine produced no output." Red
+        [void]$report.Add([pscustomobject]@{ Name = $name; Lines = 0; Suspects = 0; Status = 'ENGINE FAILED' })
+        continue
+    }
+
+    $res = Get-Content -LiteralPath $j.Json -Encoding UTF8 -Raw | ConvertFrom-Json
+    $trList = New-Object System.Collections.ArrayList
+    foreach ($b in @($res.blocks)) {
+        [void]$trList.Add([pscustomobject]@{ StartMs = [long]$b.start; EndMs = [long]$b.end; Lines = [string[]]@($b.lines) })
+    }
+    $tr = @($trList.ToArray())
+    if ($tr.Count -eq 0) {
+        Say "[X] $name : empty translation." Red
+        [void]$report.Add([pscustomobject]@{ Name = $name; Lines = 0; Suspects = 0; Status = 'EMPTY' })
+        continue
+    }
+    if ($BalanceLines) { $tr = @(Format-BalancedBlocks $tr) }
+    $tr = @(Repair-MicroOverlaps $tr)
+
+    $sus = @($res.suspects)
+    if ($sus.Count -gt 0) {
+        $rep = New-Object System.Collections.ArrayList
+        [void]$rep.Add("# $name : lines to check. Real mistakes go to Dictionaries\Fixes.txt as wrong=right.")
+        foreach ($s in $sus) {
+            [void]$rep.Add(('{0} | EN: {1} | HE: {2} | {3}' -f (Format-SrtTime ([long]$s.time)), $s.en, $s.he, $s.why))
+        }
+        Set-Content -LiteralPath (Join-Path $ReportDir ($j.Video.BaseName + '_suspects.txt')) -Value $rep.ToArray() -Encoding UTF8
+    }
+
+    $outFolder = Split-Path -Parent $j.OutVideo
+    [System.IO.Directory]::CreateDirectory($outFolder) | Out-Null
+    $heSrt = Join-Path $WorkDir ($j.Name + '_he.srt')
+    Write-HebrewSrt $tr $heSrt
+    if ($SaveSrt) {
+        $srtDir = Join-Path $outFolder 'SRT'
+        [System.IO.Directory]::CreateDirectory($srtDir) | Out-Null
+        Copy-Item -LiteralPath $heSrt -Destination (Join-Path $srtDir ($j.Video.BaseName + '.srt')) -Force
+    }
+
+    $ok = Invoke-Mux $j.Video $j.Tracks $j.SelectedId $heSrt $j.OutVideo
+    if ($ok) { Say "  [v] $name -> Output\$($j.Video.BaseName).mkv" Green }
+    [void]$report.Add([pscustomobject]@{
+        Name = $name; Lines = $tr.Count; Suspects = $sus.Count
+        Status = $(if ($ok) { 'OK' } else { 'MUX FAILED' })
+    })
+    Remove-Item -LiteralPath $heSrt -Force -ErrorAction SilentlyContinue
+}\n\n$processedJobs = @{}\n# 5. DICTIONARY REPORTS & SUMMARY + CLEANUP
 # ==============================================================================
 foreach ($sName in $phraseCounts.Keys) {
     Write-PhraseReport $phraseCounts[$sName] (Join-Path $ReportDir ($sName + '_phrases.txt'))
