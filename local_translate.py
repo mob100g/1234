@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-local_translate.py (v2.1) - Enhanced offline English -> Hebrew subtitle translation.
-Engine: CTranslate2 + OPUS-MT (opus-mt-en-he).
+local_translate.py (v3.0) - Quality-focused offline English -> Hebrew subtitle translation.
+Default engine: CTranslate2 + NLLB-200 distilled 1.3B (eng_Latn -> heb_Hebr).
+Legacy OPUS-MT remains supported by setting model_type="opus" in the manifest.
 """
 import os
 import sys
@@ -117,11 +118,14 @@ Sign Title Default Dialogue Top Bottom Note Screen Text Caption
 STOP_HE = {'\u05D4\u05D5\u05D0', '\u05D4\u05D9\u05D0', '\u05DB\u05D0\u05DF', '\u05D6\u05D4', '\u05E9\u05DC\u05D4', '\u05E9\u05DC\u05D5', '\u05E9\u05DE\u05D4', '\u05E9\u05DE\u05D5'}
 
 DEFAULTS = dict(
-    model_dir='opus-mt-en-he-ct2',
+    model_dir='nllb-200-distilled-1.3B-ct2',
+    model_type='nllb',
+    source_lang='eng_Latn',
+    target_lang='heb_Hebr',
     device='auto',
-    beam_size=4,
+    beam_size=5,
     no_repeat_ngram=4,
-    batch_tokens=2048,
+    batch_tokens=512,
     max_decoding_length=384,
     merge_sentences=True,
     merge_gap_ms=1000,
@@ -732,17 +736,42 @@ def apply_glossary_replacements(text, glossary):
 # translation engine
 # ----------------------------------------------------------------------------------------------
 class SpmTokenizer(object):
-    """Direct SentencePiece tokenizer (bypasses transformers' fast-tokenizer conversion)."""
+    """SentencePiece tokenizer used by the legacy OPUS-MT model."""
     def __init__(self, model_dir):
         self.src = spm.SentencePieceProcessor(model_file=os.path.join(model_dir, 'source.spm'))
         self.tgt = spm.SentencePieceProcessor(model_file=os.path.join(model_dir, 'target.spm'))
+        self.source_prefix = None
+        self.target_prefix = None
 
     def to_tokens(self, text):
-        # Never silently cut a long subtitle. Engine.translate splits long token streams.
         return self.src.encode(text, out_type=str) + ['</s>']
 
     def from_tokens(self, toks):
         return self.tgt.decode(toks)
+
+
+class NllbTokenizer(object):
+    """NLLB's shared SentencePiece model with explicit source/target language tokens."""
+    def __init__(self, model_dir, source_lang='eng_Latn', target_lang='heb_Hebr'):
+        spm_path = os.path.join(model_dir, 'sentencepiece.bpe.model')
+        if not os.path.isfile(spm_path):
+            raise RuntimeError('NLLB tokenizer file missing: %s. Run setup_nllb_model.bat first.' % spm_path)
+        self.spm = spm.SentencePieceProcessor(model_file=spm_path)
+        self.source_prefix = source_lang
+        self.target_prefix = target_lang
+
+    def to_tokens(self, text):
+        # NLLB requires the source language token before the SentencePiece tokens.
+        return [self.source_prefix] + self.spm.encode(text, out_type=str) + ['</s>']
+
+    def from_tokens(self, toks):
+        # CTranslate2 returns the forced target-language prefix as the first token.
+        tokens = list(toks)
+        if tokens and tokens[0] == self.target_prefix:
+            tokens = tokens[1:]
+        if '</s>' in tokens:
+            tokens = tokens[:tokens.index('</s>')]
+        return self.spm.decode(tokens)
 
 
 class Engine(object):
@@ -753,30 +782,39 @@ class Engine(object):
         self.cache = {}
 
     def _split_long_tokens(self, tokens, limit=190):
-        """Split overlong SentencePiece streams near sentence/word boundaries."""
-        body = list(tokens[:-1]) if tokens and tokens[-1] == '</s>' else list(tokens)
+        """Split long input safely; repeat NLLB's source-language token on every chunk."""
+        raw = list(tokens[:-1]) if tokens and tokens[-1] == '</s>' else list(tokens)
+        prefix = getattr(self.tok, 'source_prefix', None)
+        if prefix and raw and raw[0] == prefix:
+            body = raw[1:]
+        else:
+            prefix = None
+            body = raw
+
+        def pack(part):
+            return ([prefix] if prefix else []) + list(part) + ['</s>']
+
         if len(body) <= limit:
-            return [body + ['</s>']]
+            return [pack(body)]
         chunks = []
         while len(body) > limit:
             cut = limit
-            # Prefer a sentence boundary in the latter half of the chunk.
+            # Prefer sentence boundaries, then word boundaries.
             for i in range(limit, max(1, limit // 2), -1):
                 if body[i - 1].rstrip().endswith(('.', '!', '?', ';', ':', '…')):
                     cut = i
                     break
             else:
-                # Otherwise split before a new word, never in the middle of a word if possible.
                 for i in range(limit, max(1, limit // 2), -1):
                     if body[i].startswith('▁'):
                         cut = i
                         break
             if cut <= 0:
                 cut = limit
-            chunks.append(body[:cut] + ['</s>'])
+            chunks.append(pack(body[:cut]))
             body = body[cut:]
         if body:
-            chunks.append(body + ['</s>'])
+            chunks.append(pack(body))
         return chunks
 
     def translate(self, texts, beam=None, nrng=None):
@@ -809,10 +847,17 @@ class Engine(object):
                 owners.append(t)
 
         order = sorted(range(len(flat)), key=lambda j: len(flat[j]))
-        results = self.tr.translate_batch(
-            [flat[j] for j in order], beam_size=beam, no_repeat_ngram_size=nrng,
-            max_decoding_length=self.cfg.get('max_decoding_length', 384),
-            max_batch_size=self.cfg['batch_tokens'], batch_type='tokens')
+        ordered_batch = [flat[j] for j in order]
+        translate_kwargs = {
+            'beam_size': beam,
+            'no_repeat_ngram_size': nrng,
+            'max_decoding_length': self.cfg.get('max_decoding_length', 384),
+            'max_batch_size': self.cfg['batch_tokens'],
+            'batch_type': 'tokens',
+        }
+        if getattr(self.tok, 'target_prefix', None):
+            translate_kwargs['target_prefix'] = [[self.tok.target_prefix] for _ in ordered_batch]
+        results = self.tr.translate_batch(ordered_batch, **translate_kwargs)
         translated_chunks = [None] * len(flat)
         for j, r in zip(order, results):
             translated_chunks[j] = self.tok.from_tokens(r.hypotheses[0])
@@ -849,7 +894,16 @@ def load_engine(cfg):
 
     if not os.path.isdir(model_dir):
         raise RuntimeError('Model folder not found: %s  (run setup_model.py first)' % model_dir)
-    tok = SpmTokenizer(model_dir)
+    model_type = str(cfg.get('model_type', 'opus')).strip().lower()
+    if model_type == 'nllb':
+        tok = NllbTokenizer(
+            model_dir,
+            source_lang=cfg.get('source_lang', 'eng_Latn'),
+            target_lang=cfg.get('target_lang', 'heb_Hebr'))
+    elif model_type in ('opus', 'opus-mt', 'marian'):
+        tok = SpmTokenizer(model_dir)
+    else:
+        raise RuntimeError('Unsupported model_type: %s (use nllb or opus)' % model_type)
 
     wanted = cfg.get('device', 'auto')
     attempts = []
