@@ -1,0 +1,4 @@
+ctranslate2>=4.4,<5
+transformers>=4.40,<5
+sentencepiece>=0.1.99
+torch
