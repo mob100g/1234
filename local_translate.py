@@ -1124,6 +1124,7 @@ def main():
             s = res['stats']
             log('  [%d/%d] %s | %d lines | %.1fs | %d suspects'
                 % (idx, total_jobs, name, s['blocks_out'], s['seconds'], len(res['suspects'])))
+            log('@@JOB_DONE:%d@@' % idx)
         except Exception as e:
             failed += 1
             log('  [%d/%d] [X] %s failed: %s' % (idx, total_jobs, name, e))
