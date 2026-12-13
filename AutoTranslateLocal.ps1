@@ -1,6 +1,6 @@
 ﻿# ==============================================================================
-# AutoTranslateLocal.ps1 (v2.1 - Enhanced Offline Engine)
-# Offline subtitle translation: subtitle track -> local_translate.py (OPUS-MT)
+# AutoTranslateLocal.ps1 (v3.0 - NLLB Quality Engine)
+# Offline subtitle translation: subtitle track -> local_translate.py (NLLB-200)
 # -> Hebrew SRT -> Output\<name>.mkv
 # ASCII-only file for safe encoding in any editor.
 # ==============================================================================
@@ -35,12 +35,11 @@ $root = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $PythonExe = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python311\python.exe'
 $LocalScript = Join-Path $root 'local_translate.py'
 if (-not (Test-Path -LiteralPath $LocalScript)) { $LocalScript = 'H:\SteamLibrary\win 10\local_translate.py' }
-$ModelDir = 'H:\SteamLibrary\opus-mt-en-he-ct2'
-if (-not (Test-Path -LiteralPath $ModelDir)) { $ModelDir = Join-Path $root 'opus-mt-en-he-ct2' }
+$ModelDir = Join-Path $root 'nllb-200-distilled-1.3B-ct2'
 
 $EngineDevice = 'auto'      # auto / cuda / cpu
 $BeamSize     = 5
-$BatchTokens  = 2048
+$BatchTokens  = 512         # conservative batch size for 6 GB GPUs
 
 $DictDir   = Join-Path $root 'Dictionaries'   # Idioms.txt, Fixes.txt (shared by all series)
 $GlossDir  = Join-Path $root 'Glossaries'     # <series>.txt (names, kept between seasons)
@@ -811,6 +810,9 @@ $manifestPath = Join-Path $WorkDir 'manifest.json'
 $manifest = [ordered]@{
     settings = [ordered]@{
         model_dir    = $ModelDir
+        model_type   = 'nllb'
+        source_lang  = 'eng_Latn'
+        target_lang  = 'heb_Hebr'
         device       = $EngineDevice
         beam_size    = $BeamSize
         batch_tokens = $BatchTokens
