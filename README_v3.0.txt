@@ -16,6 +16,7 @@ AutoTranslateLocal.bat
 
 setup_nllb_model.py / setup_nllb_model.bat
     One-time NLLB download and CTranslate2 INT8 conversion.
+    The official Hugging Face tokenizer is saved locally beside the weights.
 
 FIRST SETUP
 -----------
@@ -26,12 +27,9 @@ FIRST SETUP
 
 HARDWARE NOTES
 --------------
-The model is converted to INT8. CTranslate2 documents INT8/INT8-FP32 support
-for NVIDIA compute capability 6.1, which includes the GTX 1060 generation.
-The PowerShell workflow uses a conservative token batch size of 512 for
-6 GB GPUs. If CUDA still runs out of memory, set device to "cpu" in the
-settings block of AutoTranslateLocal.ps1; it will be slower but should use
-system RAM instead.
+The model is converted to INT8. The PowerShell workflow uses a conservative
+token batch size of 512 for 6 GB GPUs. If CUDA runs out of memory, set device
+to "cpu" in AutoTranslateLocal.ps1; it will be slower but uses system RAM.
 
 QUALITY / VALIDATION
 --------------------
