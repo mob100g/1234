@@ -2,9 +2,11 @@
 # -*- coding: utf-8 -*-
 """
 Prepare NLLB-200 distilled 1.3B for AutoTranslateLocal v3.0.
-Downloads the public Hugging Face model and converts it to CTranslate2 INT8.
+Downloads the model, converts it to CTranslate2 INT8, and saves the official
+Hugging Face tokenizer beside the converted weights.
 """
 
+import importlib.metadata
 import importlib.util
 import os
 import shutil
@@ -42,6 +44,11 @@ def find_converter():
     return None
 
 
+def ensure_package(module_name, requirement, import_name=None):
+    if importlib.util.find_spec(module_name) is None:
+        pip_install(requirement)
+
+
 def main():
     print("=" * 72)
     print(" AutoTranslateLocal v3.0 - NLLB model setup")
@@ -49,72 +56,67 @@ def main():
     print(" Output: " + str(DEST))
     print("=" * 72)
 
-    # Keep an already-installed CTranslate2 build (including its CUDA support).
-    if importlib.util.find_spec("ctranslate2") is None:
+    ensure_package("ctranslate2", "ctranslate2>=4.4,<5")
+    ensure_package("sentencepiece", "sentencepiece>=0.1.99")
+    ensure_package("transformers", "transformers>=4.40,<5")
+    ensure_package("torch", "torch",)
+
+    # Upgrade only when the installed CTranslate2 is too old for this converter.
+    try:
+        version_text = importlib.metadata.version("ctranslate2")
+        version = tuple(int(part) for part in version_text.split(".")[:2])
+    except Exception:
+        version = (0, 0)
+    if version < (4, 4):
         pip_install("ctranslate2>=4.4,<5")
-
-    if importlib.util.find_spec("sentencepiece") is None:
-        pip_install("sentencepiece>=0.1.99")
-
-    if importlib.util.find_spec("transformers") is None:
-        pip_install("transformers>=4.40,<5")
-
-    if importlib.util.find_spec("torch") is None:
-        print("\nPyTorch is needed only for model conversion. Installing its CPU build.")
-        pip_install("torch", extra_args=["--index-url", "https://download.pytorch.org/whl/cpu"])
-
-    import ctranslate2
-    import sentencepiece as spm
-
-    version = tuple(int(part) for part in ctranslate2.__version__.split(".")[:2] if part.isdigit())
-    if version and version < (4, 4):
-        print("CTranslate2 4.4 or newer is required for this setup.")
-        pip_install("ctranslate2>=4.4,<5")
+        print("CTranslate2 was upgraded. Restarting setup to reload the new version.")
+        os.execv(sys.executable, [sys.executable] + sys.argv)
 
     converter = find_converter()
     if not converter:
-        print("CTranslate2 converter command was not found. Updating CTranslate2 tools.")
-        pip_install("ctranslate2>=4.4,<5")
-        converter = find_converter()
-    if not converter:
-        raise RuntimeError("ct2-transformers-converter is still unavailable.")
+        raise RuntimeError("ct2-transformers-converter was not installed with CTranslate2.")
 
     if DEST.exists() and not (DEST / "model.bin").exists():
         print("Removing an incomplete previous conversion folder.")
         shutil.rmtree(DEST)
 
     if not (DEST / "model.bin").exists():
-        cmd = [
+        run([
             converter,
             "--model", MODEL_ID,
             "--output_dir", str(DEST),
             "--quantization", "int8",
-            "--copy_files", "sentencepiece.bpe.model",
-        ]
-        run(cmd)
+        ])
 
-    spm_path = DEST / "sentencepiece.bpe.model"
-    if not spm_path.exists():
-        print("Tokenizer file was not copied by the converter; downloading it separately.")
-        from huggingface_hub import hf_hub_download
-        downloaded = hf_hub_download(repo_id=MODEL_ID, filename="sentencepiece.bpe.model")
-        shutil.copy2(downloaded, spm_path)
+    print("\nSaving the official NLLB tokenizer locally...")
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(
+        MODEL_ID, src_lang="eng_Latn", tgt_lang="heb_Hebr")
+    tokenizer.save_pretrained(DEST)
 
-    if not (DEST / "model.bin").exists() or not spm_path.exists():
-        raise RuntimeError("Conversion did not produce the required model and tokenizer files.")
+    if not (DEST / "model.bin").exists():
+        raise RuntimeError("Conversion did not produce model.bin.")
+    if not (DEST / "tokenizer_config.json").exists():
+        raise RuntimeError("The NLLB tokenizer configuration was not saved.")
 
     print("\nChecking the converted model with a short English-to-Hebrew test...")
-    processor = spm.SentencePieceProcessor(model_file=str(spm_path))
+    import ctranslate2
+    tokenizer = AutoTokenizer.from_pretrained(
+        DEST, src_lang="eng_Latn", tgt_lang="heb_Hebr", local_files_only=True)
     translator = ctranslate2.Translator(str(DEST), device="cpu", compute_type="int8")
-    source = ["eng_Latn"] + processor.encode("Hello, how are you?", out_type=str) + ["</s>"]
+    source = tokenizer.convert_ids_to_tokens(
+        tokenizer.encode("Hello, how are you?", add_special_tokens=True))
     result = translator.translate_batch(
-        [source], target_prefix=[["heb_Hebr"]], beam_size=2, max_decoding_length=64
+        [source], target_prefix=[["heb_Hebr"]],
+        beam_size=2, max_decoding_length=64
     )[0].hypotheses[0]
-    if result and result[0] == "heb_Hebr":
-        result = result[1:]
-    if "</s>" in result:
-        result = result[:result.index("</s>")]
-    probe = processor.decode(result).strip()
+    target_tokens = list(result)
+    if target_tokens and target_tokens[0] == "heb_Hebr":
+        target_tokens = target_tokens[1:]
+    target_ids = tokenizer.convert_tokens_to_ids(target_tokens)
+    probe = tokenizer.decode(
+        target_ids, skip_special_tokens=True,
+        clean_up_tokenization_spaces=True).strip()
     if not probe:
         raise RuntimeError("The converted model loaded but returned an empty test translation.")
 
