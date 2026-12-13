@@ -751,27 +751,35 @@ class SpmTokenizer(object):
 
 
 class NllbTokenizer(object):
-    """NLLB's shared SentencePiece model with explicit source/target language tokens."""
+    """Use the official Hugging Face NLLB tokenizer to preserve its exact special-token order."""
     def __init__(self, model_dir, source_lang='eng_Latn', target_lang='heb_Hebr'):
-        spm_path = os.path.join(model_dir, 'sentencepiece.bpe.model')
-        if not os.path.isfile(spm_path):
-            raise RuntimeError('NLLB tokenizer file missing: %s. Run setup_nllb_model.bat first.' % spm_path)
-        self.spm = spm.SentencePieceProcessor(model_file=spm_path)
-        self.source_prefix = source_lang
+        try:
+            from transformers import AutoTokenizer
+        except Exception as exc:
+            raise RuntimeError('Transformers tokenizer is unavailable: %s' % exc)
+        try:
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                model_dir, src_lang=source_lang, tgt_lang=target_lang,
+                local_files_only=True)
+        except Exception as exc:
+            raise RuntimeError(
+                'NLLB tokenizer files are missing or invalid in %s. Run setup_nllb_model.bat first. %s'
+                % (model_dir, exc))
+        self.source_suffix = source_lang
         self.target_prefix = target_lang
 
     def to_tokens(self, text):
-        # NLLB requires the source language token before the SentencePiece tokens.
-        return [self.source_prefix] + self.spm.encode(text, out_type=str) + ['</s>']
+        token_ids = self.tokenizer.encode(text, add_special_tokens=True)
+        return self.tokenizer.convert_ids_to_tokens(token_ids)
 
     def from_tokens(self, toks):
-        # CTranslate2 returns the forced target-language prefix as the first token.
         tokens = list(toks)
         if tokens and tokens[0] == self.target_prefix:
             tokens = tokens[1:]
-        if '</s>' in tokens:
-            tokens = tokens[:tokens.index('</s>')]
-        return self.spm.decode(tokens)
+        token_ids = self.tokenizer.convert_tokens_to_ids(tokens)
+        return self.tokenizer.decode(
+            token_ids, skip_special_tokens=True,
+            clean_up_tokenization_spaces=True)
 
 
 class Engine(object):
@@ -782,17 +790,21 @@ class Engine(object):
         self.cache = {}
 
     def _split_long_tokens(self, tokens, limit=190):
-        """Split long input safely; repeat NLLB's source-language token on every chunk."""
-        raw = list(tokens[:-1]) if tokens and tokens[-1] == '</s>' else list(tokens)
-        prefix = getattr(self.tok, 'source_prefix', None)
-        if prefix and raw and raw[0] == prefix:
-            body = raw[1:]
-        else:
-            prefix = None
-            body = raw
+        """Split long input while preserving model-specific language and EOS tokens."""
+        raw = list(tokens)
+        source_suffix = getattr(self.tok, 'source_suffix', None)
+        if source_suffix and raw and raw[-1] == source_suffix:
+            raw = raw[:-1]
+        has_eos = bool(raw and raw[-1] == '</s>')
+        body = raw[:-1] if has_eos else raw
 
         def pack(part):
-            return ([prefix] if prefix else []) + list(part) + ['</s>']
+            packed = list(part)
+            if has_eos or source_suffix:
+                packed.append('</s>')
+            if source_suffix:
+                packed.append(source_suffix)
+            return packed
 
         if len(body) <= limit:
             return [pack(body)]
@@ -893,7 +905,7 @@ def load_engine(cfg):
     model_dir = cfg['model_dir']
 
     if not os.path.isdir(model_dir):
-        raise RuntimeError('Model folder not found: %s  (run setup_model.py first)' % model_dir)
+        raise RuntimeError('Model folder not found: %s  (run setup_nllb_model.bat first)' % model_dir)
     model_type = str(cfg.get('model_type', 'opus')).strip().lower()
     if model_type == 'nllb':
         tok = NllbTokenizer(
