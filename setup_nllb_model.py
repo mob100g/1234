@@ -59,7 +59,9 @@ def main():
     ensure_package("ctranslate2", "ctranslate2>=4.4,<5")
     ensure_package("sentencepiece", "sentencepiece>=0.1.99")
     ensure_package("transformers", "transformers>=4.40,<5")
-    ensure_package("torch", "torch",)
+    if importlib.util.find_spec("torch") is None:
+        print("\\nPyTorch is needed only for model conversion. Installing its CPU build.")
+        pip_install("torch", extra_args=["--index-url", "https://download.pytorch.org/whl/cpu"])
 
     # Upgrade only when the installed CTranslate2 is too old for this converter.
     try:
