@@ -804,51 +804,12 @@ foreach ($v in $videoFiles) {
 if ($jobs.Count -eq 0) { Say "`nNothing to translate." Yellow; Exit-Script }
 
 # ==============================================================================
-# 3. RUN THE LOCAL ENGINE ONCE FOR ALL EPISODES (model loads once)
-# ==============================================================================
-$manifestPath = Join-Path $WorkDir 'manifest.json'
-$manifest = [ordered]@{
-    settings = [ordered]@{
-        model_dir    = $ModelDir
-        model_type   = 'nllb'
-        source_lang  = 'eng_Latn'
-        target_lang  = 'heb_Hebr'
-        device       = $EngineDevice
-        beam_size    = $BeamSize
-        batch_tokens = $BatchTokens
-        max_decoding_length = 384
-        idioms_file  = (Join-Path $DictDir 'Idioms.txt')
-        fixes_file   = (Join-Path $DictDir 'Fixes.txt')
-    }
-    jobs = @($jobs.ToArray())
-}
-$manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
-
-Say "`n======================================================================" DarkCyan
-Say "  TRANSLATING $($jobs.Count) EPISODE(S) VIA LOCAL ENGINE" Cyan
-Say "======================================================================" DarkCyan
-$pyLog = Join-Path $LogDir ('engine_' + (Get-Date -Format 'HHmmss') + '.txt')
-& $PythonExe $LocalScript $manifestPath 2>&1 | ForEach-Object {
-    $line = [string]$_
-    if ($line -match '^@@JOB_DONE:(\d+)@@
-$engineCode = $LASTEXITCODE
-Write-AppLog "Engine exit code: $engineCode (full output: $pyLog)"
-
-# Fallback: record jobs that failed before producing a completion event.
-foreach ($j in $jobInfo) {
-    if (-not $processedJobs.ContainsKey($j.Name)) {
-        Complete-TranslatedJob $j
-        $processedJobs[$j.Name] = $true
-    }
-}
-
-# ==============================================================================
-# ==============================================================================\n# 4. PER-EPISODE OUTPUT: run as soon as Python finishes each episode\n# ==============================================================================\nfunction Complete-TranslatedJob($j) {
+function Complete-TranslatedJob($j) {
     $name = $j.Video.Name
     if (-not (Test-Path -LiteralPath $j.Json)) {
         Say "[X] $name : the engine produced no output." Red
         [void]$report.Add([pscustomobject]@{ Name = $name; Lines = 0; Suspects = 0; Status = 'ENGINE FAILED' })
-        continue
+        return
     }
 
     $res = Get-Content -LiteralPath $j.Json -Encoding UTF8 -Raw | ConvertFrom-Json
@@ -860,7 +821,7 @@ foreach ($j in $jobInfo) {
     if ($tr.Count -eq 0) {
         Say "[X] $name : empty translation." Red
         [void]$report.Add([pscustomobject]@{ Name = $name; Lines = 0; Suspects = 0; Status = 'EMPTY' })
-        continue
+        return
     }
     if ($BalanceLines) { $tr = @(Format-BalancedBlocks $tr) }
     $tr = @(Repair-MicroOverlaps $tr)
@@ -892,7 +853,68 @@ foreach ($j in $jobInfo) {
         Status = $(if ($ok) { 'OK' } else { 'MUX FAILED' })
     })
     Remove-Item -LiteralPath $heSrt -Force -ErrorAction SilentlyContinue
-}\n\n$processedJobs = @{}\n# 5. DICTIONARY REPORTS & SUMMARY + CLEANUP
+}\n\n$processedJobs = @{}
+
+$processedJobs = @{}
+
+# 3. RUN THE LOCAL ENGINE ONCE FOR ALL EPISODES (model loads once)
+# ==============================================================================
+$manifestPath = Join-Path $WorkDir 'manifest.json'
+$manifest = [ordered]@{
+    settings = [ordered]@{
+        model_dir    = $ModelDir
+        model_type   = 'nllb'
+        source_lang  = 'eng_Latn'
+        target_lang  = 'heb_Hebr'
+        device       = $EngineDevice
+        beam_size    = $BeamSize
+        batch_tokens = $BatchTokens
+        max_decoding_length = 384
+        idioms_file  = (Join-Path $DictDir 'Idioms.txt')
+        fixes_file   = (Join-Path $DictDir 'Fixes.txt')
+    }
+    jobs = @($jobs.ToArray())
+}
+$manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+
+Say "`n======================================================================" DarkCyan
+Say "  TRANSLATING $($jobs.Count) EPISODE(S) VIA LOCAL ENGINE" Cyan
+Say "======================================================================" DarkCyan
+$pyLog = Join-Path $LogDir ('engine_' + (Get-Date -Format 'HHmmss') + '.txt')
+& $PythonExe $LocalScript $manifestPath 2>&1 | ForEach-Object {
+    $line = [string]$_
+    if ($line -match '^@@JOB_DONE:(\d+)@@$') {
+        $doneIndex = [int]$Matches[1] - 1
+        if ($doneIndex -ge 0 -and $doneIndex -lt $jobInfo.Count) {
+            $doneJob = $jobInfo[$doneIndex]
+            if (-not $processedJobs.ContainsKey($doneJob.Name)) {
+                Complete-TranslatedJob $doneJob
+                $processedJobs[$doneJob.Name] = $true
+            }
+        }
+        return
+    }
+    $col = if ($line -match '\[X\]') { 'Red' }
+           elseif ($line -match '\[!\]') { 'Yellow' }
+           elseif ($line -match '\[\d+/\d+\]') { 'Green' }
+           elseif ($line -match '\[i\]') { 'Cyan' }
+           else { 'Gray' }
+    Write-Host $line -ForegroundColor $col
+    Add-Content -LiteralPath $pyLog -Value $line -Encoding UTF8
+}
+$engineCode = $LASTEXITCODE
+Write-AppLog "Engine exit code: $engineCode (full output: $pyLog)"
+
+# Fallback: record jobs that failed before producing a completion event.
+foreach ($j in $jobInfo) {
+    if (-not $processedJobs.ContainsKey($j.Name)) {
+        Complete-TranslatedJob $j
+        $processedJobs[$j.Name] = $true
+    }
+}
+
+# ==============================================================================
+# ==============================================================================\n# 4. PER-EPISODE OUTPUT: run as soon as Python finishes each episode\n# ==============================================================================\n# 5. DICTIONARY REPORTS & SUMMARY + CLEANUP
 # ==============================================================================
 foreach ($sName in $phraseCounts.Keys) {
     Write-PhraseReport $phraseCounts[$sName] (Join-Path $ReportDir ($sName + '_phrases.txt'))
